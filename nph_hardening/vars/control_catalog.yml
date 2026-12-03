@@ -1,0 +1,94 @@
+---
+# Checks of the CCB controls, keyed by the control's external_reference_id (as sent in
+# nph_controls). A control of the baseline without an entry here is not evaluated and stays
+# PENDING in the NPH.
+#
+# audit:     bash script run on the asset. Exit 0 = COMPLIANT, 1 = NON_COMPLIANT, any other
+#            code = the check could not run (nothing is sent). stdout/stderr become the
+#            evidence in the NPH, so print what was found.
+# remediate: optional bash script, run only with nph_remediate=true and after a
+#            NON_COMPLIANT audit; the audit runs again afterwards.
+#
+# The scripts are templated by Ansible: do not write "{{" or "{%" in them.
+# The keys below match the development CCB seed (database/seeds/*_seed_control_catalog.ts).
+# CIS numbering changes between benchmarks and versions; adjust the keys to the CCB in use.
+
+nph_control_catalog:
+  CIS-1.1.1:
+    description: cramfs filesystem disabled
+    audit: |
+      if lsmod | grep -qw cramfs; then echo "cramfs module is loaded"; exit 1; fi
+      if ! modinfo cramfs >/dev/null 2>&1; then echo "cramfs module not available in this kernel"; exit 0; fi
+      if modprobe -n -v cramfs 2>/dev/null | grep -Eq '^\s*install\s+/bin/(true|false)'; then
+        echo "cramfs is disabled in modprobe.d"; exit 0
+      fi
+      echo "cramfs can be loaded"; exit 1
+    remediate: |
+      printf 'install cramfs /bin/false\nblacklist cramfs\n' > /etc/modprobe.d/nph-cramfs.conf
+      modprobe -r cramfs 2>/dev/null || true
+      echo "wrote /etc/modprobe.d/nph-cramfs.conf"
+
+  CIS-1.4.1:
+    description: bootloader password set
+    # No remediation: setting it needs a password, which must not live in the playbook.
+    audit: |
+      for f in /boot/grub2/user.cfg /boot/efi/EFI/*/user.cfg; do
+        if [ -f "$f" ] && grep -q '^GRUB2_PASSWORD=' "$f"; then echo "GRUB2_PASSWORD set in $f"; exit 0; fi
+      done
+      for f in /boot/grub2/grub.cfg /boot/grub/grub.cfg; do
+        if [ -f "$f" ] && grep -Eq '^\s*set\s+superusers' "$f" && grep -Eq '^\s*password(_pbkdf2)?\s' "$f"; then
+          echo "superuser and password set in $f"; exit 0
+        fi
+      done
+      echo "no bootloader password found"; exit 1
+
+  CIS-5.2.4:
+    description: SSH root login disabled
+    # Run the job with a non-root SSH user (sudo): after this remediation root can no longer log in.
+    audit: |
+      if ! command -v sshd >/dev/null; then echo "sshd not installed"; exit 0; fi
+      value=$(sshd -T 2>/dev/null | awk '$1 == "permitrootlogin" { print $2 }')
+      if [ -z "$value" ]; then echo "could not read the effective sshd configuration"; exit 2; fi
+      echo "permitrootlogin $value"
+      [ "$value" = "no" ]
+    remediate: |
+      config=/etc/ssh/sshd_config
+      if [ -d /etc/ssh/sshd_config.d ] && grep -Eq '^\s*Include\s+/etc/ssh/sshd_config\.d' "$config"; then
+        # sshd keeps the first value it reads, and the Include comes first in RHEL 9 and Ubuntu 22.
+        echo 'PermitRootLogin no' > /etc/ssh/sshd_config.d/00-nph-permitrootlogin.conf
+      else
+        sed -ri 's/^\s*#?\s*PermitRootLogin\s+.*/PermitRootLogin no/' "$config"
+        grep -q '^PermitRootLogin no' "$config" || echo 'PermitRootLogin no' >> "$config"
+      fi
+      sshd -t && (systemctl reload sshd 2>/dev/null || systemctl reload ssh)
+
+  CIS-6.1.2:
+    description: /etc/passwd owned by root:root, mode 644 or stricter
+    audit: |
+      read -r mode owner group < <(stat -Lc '%a %U %G' /etc/passwd)
+      echo "/etc/passwd mode $mode owner $owner:$group"
+      [ "$owner" = root ] && [ "$group" = root ] && [ $(( 0$mode & 0133 )) -eq 0 ]
+    remediate: |
+      chown root:root /etc/passwd && chmod u-x,go-wx /etc/passwd && stat -Lc '%a %U %G' /etc/passwd
+
+  CIS-3.3.1:
+    description: IPv4 packet forwarding disabled
+    audit: |
+      value=$(sysctl -n net.ipv4.ip_forward)
+      echo "net.ipv4.ip_forward = $value"
+      [ "$value" = "0" ]
+    remediate: |
+      echo 'net.ipv4.ip_forward = 0' > /etc/sysctl.d/60-nph-ip-forward.conf
+      sysctl -w net.ipv4.ip_forward=0
+
+  CIS-2.2.2:
+    description: X Window server not installed
+    # No remediation: removing packages is left to a reviewed change.
+    audit: |
+      if command -v rpm >/dev/null && rpm -q xorg-x11-server-common >/dev/null 2>&1; then
+        echo "xorg-x11-server-common is installed"; exit 1
+      fi
+      if command -v dpkg-query >/dev/null && dpkg-query -W -f='${Status}\n' 'xserver-xorg*' 2>/dev/null | grep -q 'install ok installed'; then
+        echo "xserver-xorg is installed"; exit 1
+      fi
+      echo "X Window server not installed"

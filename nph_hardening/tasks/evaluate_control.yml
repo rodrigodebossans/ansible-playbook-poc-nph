@@ -1,0 +1,90 @@
+---
+# Evaluates one control (nph_control_id) on the current asset.
+#
+# The control comes from nph_controls (sent by the NPH) and its check from
+# nph_control_catalog, by external_reference_id. Audit exit codes:
+#   0 -> COMPLIANT, 1 -> NON_COMPLIANT, anything else -> check error (not sent).
+# Controls without a check, or whose check errored, are not sent: the NPH keeps them
+# PENDING, which is never counted as compliant.
+
+- name: Resolve the control and its check
+  ansible.builtin.set_fact:
+    nph_control: "{{ nph_controls_by_id[nph_control_id | string] | default({}) }}"
+    nph_check: >-
+      {{ nph_control_catalog[(nph_controls_by_id[nph_control_id | string] | default({})).external_reference_id | default('')]
+         | default({}) }}
+
+- name: Skip a control without a check in the catalog
+  ansible.builtin.set_fact:
+    nph_host_skipped: >-
+      {{ nph_host_skipped + [{'control_id': nph_control_id,
+                              'reference': nph_control.external_reference_id | default('?'),
+                              'reason': 'NOT_IMPLEMENTED'}] }}
+  when: nph_check.audit is not defined
+
+- name: Evaluate {{ nph_control.external_reference_id | default(nph_control_id) }}
+  when: nph_check.audit is defined
+  environment:
+    PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    LC_ALL: C
+  block:
+    - name: Audit {{ nph_control.external_reference_id }}
+      ansible.builtin.shell: "{{ nph_check.audit }}"
+      args:
+        executable: /bin/bash
+      register: nph_audit
+      changed_when: false
+      failed_when: false
+      # The audit only reads, so it also runs when the job is launched in check mode.
+      check_mode: false
+
+    - name: Remediate {{ nph_control.external_reference_id }}
+      ansible.builtin.shell: "{{ nph_check.remediate }}"
+      args:
+        executable: /bin/bash
+      register: nph_remediation
+      failed_when: false
+      when:
+        - nph_remediate | bool
+        - nph_audit.rc == 1
+        - nph_check.remediate is defined
+
+    - name: Audit {{ nph_control.external_reference_id }} again after the remediation
+      ansible.builtin.shell: "{{ nph_check.audit }}"
+      args:
+        executable: /bin/bash
+      register: nph_reaudit
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: nph_remediation is not skipped
+
+    - name: Keep the final audit
+      ansible.builtin.set_fact:
+        nph_final: "{{ nph_audit if nph_reaudit is skipped else nph_reaudit }}"
+        nph_remediated: "{{ nph_remediation is not skipped }}"
+
+    - name: Record the result of {{ nph_control.external_reference_id }}
+      ansible.builtin.set_fact:
+        nph_host_results: >-
+          {{ nph_host_results + [{
+               'control_id': nph_control_id | int,
+               'status': 'COMPLIANT' if nph_final.rc == 0 else 'NON_COMPLIANT',
+               'details': nph_details[:(nph_details_max_length | int)],
+               'evaluated_at': now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ')
+             }] }}
+      vars:
+        nph_details: >-
+          {{ nph_control.external_reference_id }}: {{ (nph_audit.stdout ~ ' ' ~ nph_audit.stderr) | trim }}
+          {%- if nph_remediated %} | Remediation rc={{ nph_remediation.rc | default('-') }}:
+          {{ (nph_remediation.stdout | default('') ~ ' ' ~ nph_remediation.stderr | default('')) | trim }}
+          | After remediation: {{ (nph_final.stdout ~ ' ' ~ nph_final.stderr) | trim }}{% endif %}
+      when: nph_final.rc in [0, 1]
+
+    - name: Skip a control whose check could not run
+      ansible.builtin.set_fact:
+        nph_host_skipped: >-
+          {{ nph_host_skipped + [{'control_id': nph_control_id,
+                                  'reference': nph_control.external_reference_id,
+                                  'reason': 'CHECK_ERROR rc=' ~ nph_final.rc}] }}
+      when: nph_final.rc not in [0, 1]

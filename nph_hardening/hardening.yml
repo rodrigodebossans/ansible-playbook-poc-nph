@@ -1,0 +1,194 @@
+---
+# NPH hardening playbook, launched by the NPH through the AAP Job Template
+# (POST /v1/hardening/automated-processes/:id/launch).
+#
+# Contract with the NPH (docs/hardening_results.md):
+#   in:  extra_vars nph_process_id, nph_assets[], nph_baseline, nph_controls[]
+#   out: POST {NPH}/v1/hardening/ansible-results, one result per asset x control
+#
+# Play 1 (localhost): checks the extra_vars and builds the inventory from nph_assets (add_host),
+#   so only the assets selected in the NPH are touched, whatever the template inventory holds.
+# Play 2 (nph_targets): audits each control in nph_assets[].control_ids, remediates when
+#   nph_remediate is true, and keeps the results on the host.
+# Play 3 (localhost): sends the results to the NPH in batches; the job fails if the NPH does
+#   not record them.
+
+- name: NPH | Prepare the hardening scope
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars/defaults.yml
+    - vars/control_catalog.yml
+  tasks:
+    - name: Check the variables sent by the NPH
+      ansible.builtin.assert:
+        that:
+          - nph_process_id is defined
+          - (nph_process_id | int) > 0
+          - nph_assets is defined
+          - nph_assets is sequence
+          - nph_assets | length > 0
+          - nph_controls is defined
+          - nph_controls is sequence
+        fail_msg: >-
+          nph_process_id, nph_assets or nph_controls missing. Launch the job from the NPH and
+          keep "Prompt on launch" enabled for Variables in the Job Template.
+        quiet: true
+
+    - name: Check the NPH results credential and the AAP job id
+      ansible.builtin.assert:
+        that:
+          - nph_results_base_url | length > 0
+          - nph_results_secret | length > 0
+          - nph_job_id | string | length > 0
+        fail_msg: >-
+          NPH_RESULTS_URL / NPH_RESULTS_SECRET not injected, or the AAP job id is unknown.
+          Attach the "NPH Hardening Results" credential to the Job Template.
+        quiet: true
+      when: nph_post_results | bool
+
+    - name: Add the NPH assets to the inventory of this job
+      ansible.builtin.add_host:
+        # The id keeps the name unique: two assets may share a hostname with different IPs.
+        name: "nph_asset_{{ item.id }}"
+        groups: nph_targets
+        ansible_host: "{{ item.ip_address | default(item.hostname, true) }}"
+        nph_asset_id: "{{ item.id | int }}"
+        nph_asset_hostname: "{{ item.hostname }}"
+        nph_asset_control_ids: "{{ item.control_ids }}"
+      loop: "{{ nph_assets }}"
+      loop_control:
+        label: "{{ item.id }} {{ item.hostname }}"
+      # An empty control_ids means the baseline does not apply to the asset: nothing to run.
+      when: item.control_ids | default([]) | length > 0
+      changed_when: false
+
+    - name: Show the scope received
+      ansible.builtin.debug:
+        msg:
+          - "Process {{ nph_process_id }}, AAP job {{ nph_job_id }}"
+          - "Baseline: {{ nph_baseline.name | default('-') }} {{ nph_baseline.version | default('') }}"
+          - "Assets: {{ nph_assets | length }} ({{ groups['nph_targets'] | default([]) | length }} with controls)"
+          - "Controls: {{ nph_controls | length }}"
+          - "Not implemented in vars/control_catalog.yml (stay PENDING in the NPH): {{ nph_unmapped | join(', ') if nph_unmapped | length > 0 else 'none' }}"
+      vars:
+        nph_unmapped: "{{ nph_controls | map(attribute='external_reference_id') | reject('in', nph_control_catalog.keys() | list) | list }}"
+
+- name: NPH | Evaluate the controls on each asset
+  hosts: nph_targets
+  gather_facts: false
+  become: "{{ nph_become | bool }}"
+  vars_files:
+    - vars/defaults.yml
+    - vars/control_catalog.yml
+  vars:
+    nph_controls_by_id: "{{ dict(nph_controls | map(attribute='id') | map('string') | zip(nph_controls)) }}"
+  tasks:
+    - name: Start the result list of the asset
+      ansible.builtin.set_fact:
+        nph_host_results: []
+        nph_host_skipped: []
+
+    - name: Evaluate each control applicable to the asset
+      ansible.builtin.include_tasks: tasks/evaluate_control.yml
+      loop: "{{ nph_asset_control_ids }}"
+      loop_control:
+        loop_var: nph_control_id
+
+    - name: Show the outcome of the asset
+      ansible.builtin.debug:
+        msg:
+          - "Asset {{ nph_asset_id }} ({{ nph_asset_hostname }})"
+          - "COMPLIANT: {{ nph_host_results | selectattr('status', 'equalto', 'COMPLIANT') | list | length }}"
+          - "NON_COMPLIANT: {{ nph_host_results | selectattr('status', 'equalto', 'NON_COMPLIANT') | list | length }}"
+          - "Not sent (stay PENDING): {{ nph_host_skipped | map('to_json') | join(', ') if nph_host_skipped | length > 0 else 'none' }}"
+
+- name: NPH | Send the results to the NPH
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars/defaults.yml
+  vars:
+    # The NPH takes up to 500 assets and 2000 results per batch, and every asset gets the
+    # same controls, so the batch size comes from the number of controls.
+    nph_batch_assets: "{{ [1, [500, (2000 / ([nph_controls | length, 1] | max)) | int] | min] | max }}"
+  tasks:
+    - name: Collect the results of every asset
+      ansible.builtin.set_fact:
+        nph_payload_assets: >-
+          {{ nph_payload_assets | default([]) + [{
+               'asset_id': hostvars[item].nph_asset_id | int,
+               'hostname': hostvars[item].nph_asset_hostname,
+               'controls': hostvars[item].nph_host_results
+             }] }}
+      loop: "{{ groups['nph_targets'] | default([]) }}"
+      when: hostvars[item].nph_host_results | default([]) | length > 0
+
+    - name: Report the assets without results
+      ansible.builtin.debug:
+        msg: >-
+          No result for asset {{ hostvars[item].nph_asset_id }} ({{ hostvars[item].nph_asset_hostname }}):
+          unreachable, or no control implemented. Its controls stay PENDING in the NPH.
+      loop: "{{ groups['nph_targets'] | default([]) }}"
+      when: hostvars[item].nph_host_results | default([]) | length == 0
+
+    - name: Send the batches to POST /v1/hardening/ansible-results
+      ansible.builtin.uri:
+        url: "{{ nph_results_base_url }}/v1/hardening/ansible-results"
+        method: POST
+        headers:
+          X-NPH-Results-Secret: "{{ nph_results_secret }}"
+        body_format: json
+        body: "{{ {'process_id': nph_process_id | int, 'job_id': nph_job_id | string, 'results': item} }}"
+        status_code: [200]
+        validate_certs: "{{ not (nph_skip_tls_verify | bool) }}"
+        timeout: 60
+      loop: "{{ nph_payload_assets | default([]) | batch(nph_batch_assets | int) | list }}"
+      loop_control:
+        index_var: nph_batch_index
+        label: "batch {{ nph_batch_index + 1 }} ({{ item | length }} assets)"
+      register: nph_post
+      # Retried: network failure (-1), 409 (right after the launch the NPH may still be recording
+      # the job id) and 5xx. A resent batch is answered as `unchanged`, so retrying is safe.
+      until: nph_post.status in [200, 400, 401, 404, 422]
+      retries: "{{ nph_post_retries | int }}"
+      delay: "{{ nph_post_retry_delay | int }}"
+      failed_when: false
+      # The secret travels in the request headers.
+      no_log: true
+      when: nph_post_results | bool
+
+    - name: Show what the NPH recorded
+      ansible.builtin.debug:
+        msg: >-
+          {% if item.status == 200 %}HTTP 200: received={{ item.json.received }}
+          created={{ item.json.created }} updated={{ item.json.updated }}
+          unchanged={{ item.json.unchanged }} rejected={{ item.json.rejected | length }}
+          {%- else %}HTTP {{ item.status }}: {{ item.json.code | default('') }}
+          {{ item.json.message | default(item.msg | default('')) }}{% endif %}
+      loop: "{{ nph_post.results | default([]) }}"
+      loop_control:
+        index_var: nph_batch_index
+        label: "batch {{ nph_batch_index + 1 }}"
+      when:
+        - nph_post_results | bool
+        - item is not skipped
+
+    - name: Show the items refused by the NPH
+      ansible.builtin.debug:
+        msg: "{{ nph_rejected }}"
+      vars:
+        nph_rejected: "{{ nph_post.results | default([]) | selectattr('status', 'defined') | selectattr('status', 'equalto', 200) | map(attribute='json') | map(attribute='rejected') | flatten }}"
+      when:
+        - nph_post_results | bool
+        - nph_rejected | length > 0
+
+    - name: Fail the job when the NPH did not record every batch
+      ansible.builtin.assert:
+        that:
+          - nph_post.results | default([]) | selectattr('status', 'defined') | rejectattr('status', 'equalto', 200) | list | length == 0
+        fail_msg: "The NPH refused or did not answer some batches; see the tasks above."
+        quiet: true
+      when: nph_post_results | bool

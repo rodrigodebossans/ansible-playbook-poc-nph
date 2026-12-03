@@ -1,0 +1,26 @@
+---
+# Defaults of the NPH hardening playbook. Extra variables of the Job Template (or a survey)
+# override them; the NPH itself only sends nph_process_id, nph_assets, nph_baseline and
+# nph_controls.
+
+# AAP injects awx_job_id in every job. Outside AAP (local test), pass -e nph_job_id=<id>.
+nph_job_id: "{{ awx_job_id | default(tower_job_id) | default('') }}"
+
+# false: audit only. true: run the remediation of a NON_COMPLIANT control and audit again.
+nph_remediate: false
+
+# The checks read root-only files (/etc/shadow, grub.cfg, sshd -T).
+nph_become: true
+
+# false: evaluate and print, without calling the NPH (dry run of the checks).
+nph_post_results: true
+nph_post_retries: 6
+nph_post_retry_delay: 10
+
+# Injected by the "NPH Hardening Results" credential (see README.md).
+nph_results_base_url: "{{ lookup('ansible.builtin.env', 'NPH_RESULTS_URL') | regex_replace('/+$', '') }}"
+nph_results_secret: "{{ lookup('ansible.builtin.env', 'NPH_RESULTS_SECRET') }}"
+nph_skip_tls_verify: "{{ lookup('ansible.builtin.env', 'NPH_SKIP_TLS_VERIFY') | default('false', true) }}"
+
+# Width of the evidence column in the NPH (HARDENING_RESULT_TEXT_MAX_LENGTH).
+nph_details_max_length: 4000
